@@ -4,15 +4,27 @@ __pycache__/
 
 # Environments
 .env
+.flaskenv
 venv/
 env/
 ENV/
+.py_venv/
+*.venv
+
+# Notebooks & Checkpoints
+*.ipynb
+.ipynb_checkpoints/
 
 # Database
 *.db
 *.sqlite3
 
-# IDE / Editor
+# IDE / Editor / Tools
 .vscode/
 .idea/
-.ipynb_checkpoints/
+.gemini/
+
+#Other stuff
+app/alembic_working.md
+.gemini
+app/experiment_shit.ipynb
