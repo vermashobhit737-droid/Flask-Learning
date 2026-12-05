@@ -17,6 +17,12 @@ A living compendium of engineering concepts, framework internals, hidden mechani
 10. [SQLAlchemy 2.0 Models, Defaults & Relationships](#10-sqlalchemy-20-models-defaults--relationships)
 11. [SQLAlchemy Session Lifecycle & Query Execution Mechanics](#11-sqlalchemy-session-lifecycle--query-execution-mechanics)
 12. [Relationship Queries (`u.posts.select()`) & Legacy 1.x vs. Modern 2.0](#12-relationship-queries-upostsselect--legacy-1x-vs-modern-20)
+13. [Flask Application Context (`app.app_context()`) & `flask shell`](#13-flask-application-context-appapp_context--flask-shell)
+14. [SQLAlchemy 2.0 Filtering/Ordering & Dev Database Resets](#14-sqlalchemy-20-filteringordering--dev-database-resets)
+15. [Dependency Freezing & Transitive Packages (`pip freeze`)](#15-dependency-freezing--transitive-packages-pip-freeze)
+16. [`UserMixin`, `db.Model`, & Flask-Login's User Interface](#16-usermixin-dbmodel--flask-logins-user-interface)
+17. [End-to-End Authentication Flow & Database Lookup Mechanics](#17-end-to-end-authentication-flow--database-lookup-mechanics)
+18. [Cookies, `SECRET_KEY`, & Stateless Client-Side Sessions](#18-cookies-secret_key--stateless-client-side-sessions)
 
 ---
 
@@ -50,7 +56,12 @@ A living compendium of engineering concepts, framework internals, hidden mechani
 * **Reference:** `.flaskenv` ➔ `app/__init__.py` ➔ `db.metadata` ➔ `migrations/env.py`
 * **Key Takeaways:**
   * Alembic does **not** scan files on disk for models.
-  * Models inheriting `db.Model` register their schema into memory at `db.metadata` when imported.
+  * Every time a class inherits from `db.Model`, SQLAlchemy quietly registers that table's schema into an internal registry called `db.metadata` when imported.
+  * When `flask db migrate` runs, it calls `migrations/env.py`, which simply looks at:
+    ```python
+    target_metadata = current_app.extensions['migrate'].db.metadata
+    ```
+    — asking `db.metadata`: *"What models have been imported into Python memory so far?"*
   * If a model file is never imported in `app/__init__.py`, Alembic won't detect it: *"No changes in schema detected."*
 
 ---
@@ -238,3 +249,177 @@ author: so.Mapped[User] = so.relationship(back_populates='posts')
   2. **Explicit SQL Syntax:** `sa.select()`, `.where()`, and `.order_by()` mirror actual SQL without hidden magic.
   3. **IDE & Type Checking:** Works cleanly with `so.Mapped` for accurate autocomplete and static analysis.
 
+
+---
+
+### 13. Flask Application Context (`app.app_context()`) & `flask shell`
+
+* **Reference:** `run.py`, `app/__init__.py`
+
+#### A. Why Flask Pushes & Pops the App Context Per Request
+* **Same App, Dynamic Slot:** Flask does **not** create a new `app` or a different `SQLALCHEMY_DATABASE_URI` for each request. Instead, on every incoming HTTP request, Flask **pushes** an application context pointing to your **same** `app` instance onto a thread/async-local stack (filling the `current_app` slot), and **pops** it when the request finishes.
+* **Why It Exists:** Modules like `models.py` import `db` without passing `app` around. `db` reads `current_app.config["SQLALCHEMY_DATABASE_URI"]` at runtime, and popping at the end of the request prevents state from leaking into other requests or threads.
+* **Raw Python REPL / Standalone Scripts:** Outside of an HTTP request, nothing triggers Flask's automatic push/pop cycle, so `current_app` is empty and DB calls raise `RuntimeError: Working outside of application context.` You must push it manually:
+  ```python
+  with app.app_context():
+      # current_app now points to `app`, so `db` can read its config
+      db.create_all()
+  # Context is automatically popped on exit
+  ```
+
+#### B. `flask shell` & `@app.shell_context_processor`
+* **`flask shell`:** Starts a Python interpreter with the application context **already pushed** and `app` pre-imported.
+* **`@app.shell_context_processor` in `run.py`:** Lives in the top-level entry point (`run.py`)—not inside `app/__init__.py` or `app/models.py`—to keep the `app` package clean and avoid circular imports. Returning a dictionary pre-imports those symbols into every `flask shell` session:
+  ```python
+  @app.shell_context_processor
+  def make_shell_context():
+      return {"sa": sa, "so": so, "db": db, "User": User, "Post": Post}
+  ```
+
+---
+
+### 14. SQLAlchemy 2.0 Filtering/Ordering & Dev Database Resets
+
+* **Reference:** `sa.select()`, `flask db downgrade base`, `flask db upgrade`
+
+#### A. Chaining `.where()`, `.like()`, and `.order_by()`
+* You can chain SQL clauses onto `sa.select(Model)` before passing the statement to `db.session.scalars(query)`:
+  ```python
+  # Reverse alphabetical order
+  query = sa.select(User).order_by(User.username.desc())
+  db.session.scalars(query).all()
+
+  # Pattern matching with SQL LIKE ('%' is the wildcard)
+  query = sa.select(User).where(User.username.like('s%'))
+  db.session.scalars(query).all()
+  ```
+
+#### B. Quick Dev Reset: `flask db downgrade base` + `flask db upgrade`
+* Every migration script in `migrations/versions/` has an `upgrade()` (creates/alters tables) and a `downgrade()` (reverts them, usually dropping tables/columns).
+* **`flask db downgrade base`:** Reverses every migration back to `base` (initial empty state with no tables). Dropping the tables **deletes all stored rows**.
+* **`flask db upgrade`:** Re-applies all migrations forward to `head` (the latest migration), recreating the exact same tables completely empty.
+* **Dev-Only Trick:** Because migrations do not preserve row data, running `downgrade base` followed by `upgrade` is a fast way during development to wipe test data and start with clean tables. Never run this in production where real user data must be preserved.
+
+---
+
+### 15. Dependency Freezing & Transitive Packages (`pip freeze`)
+
+* **Reference:** `requirements.txt`, `.py_venv`, `app/experiment_shit.ipynb`
+* **Command:**
+  * `pip freeze > requirements.txt` (or `uv pip freeze > requirements.txt` / `poetry export ...`) captures **every** package currently installed in your active Python environment with pinned versions.
+* **Why Unexpected Packages Appear (Transitive Dependencies):**
+  * You only ran `pip install` on top-level libraries (`Flask`, `Flask-Login`, `Flask-Migrate`, `Flask-SQLAlchemy`, `Flask-WTF`, `python-dotenv`), yet `requirements.txt` contains 44 packages because pip also freezes **dependencies of dependencies**:
+    * **Flask:** `blinker`, `click`, `itsdangerous`, `Jinja2`, `MarkupSafe`, `Werkzeug`, `colorama`
+    * **Flask-Migrate / Flask-SQLAlchemy:** `alembic`, `Mako`, `SQLAlchemy`, `typing_extensions`
+    * **Flask-WTF:** `WTForms`
+  * **IDE / Notebook Tools:** Running a `.ipynb` notebook in VS Code installs `ipykernel` and its full IPython/debugger stack (`ipython`, `jupyter_client`, `debugpy`, `pyzmq`, `tornado`, `jedi`, etc.) into `.py_venv`, so `pip freeze` captures those too.
+* **Cleanup Tip:** Your Flask app doesn't need Jupyter packages to run in production—split dev/notebook tools into a separate `requirements-dev.txt` when deploying.
+
+---
+
+### 16. `UserMixin`, `db.Model`, & Flask-Login's User Interface
+
+* **Reference:** `app/models.py`, `app/__init__.py` (`login = LoginManager(app)`)
+* **Multiple Inheritance (`class User(UserMixin, db.Model):`):**
+  * **`db.Model`** (Flask-SQLAlchemy): Turns `User` into a database table mapped in `db.metadata`, giving it ORM querying and relationships.
+  * **`UserMixin`** (`flask_login`): Supplies default implementations for the 4 properties/methods Flask-Login expects on every user object (without writing boilerplate yourself):
+
+| Property / Method | Real `User` (via `UserMixin`) | Not Logged In (`AnonymousUserMixin`) | Purpose |
+| :--- | :--- | :--- | :--- |
+| `is_authenticated` | `True` *(or `self.is_active`)* | `False` | Has the user logged in? (Does **not** check permissions or safety) |
+| `is_active` | `True` *(unless overridden)* | `False` | Is the account allowed to log in? (Can be set `False` to ban/suspend accounts) |
+| `is_anonymous` | `False` | `True` | Is this an unauthenticated guest? (Opposite of `is_authenticated` in normal cases) |
+| `get_id()` | `str(self.id)` | `None` | Returns the unique user ID as a **`str`** to store in the session cookie |
+
+* **`is_anonymous` vs. `not current_user.is_authenticated`:**
+  * In almost all code, `not current_user.is_authenticated` is enough. `is_anonymous` exists mostly for cleaner Jinja templates (`{% if current_user.is_anonymous %}`) and legacy compatibility.
+  * **Subtle Edge Case (`is_active = False`):** In `UserMixin`, `is_authenticated` returns `self.is_active`. So for a real, banned/deactivated user (`is_active = False`), `is_authenticated` is `False`, while `is_anonymous` is still `False` (they are a known inactive user, not an anonymous visitor).
+* **Why `get_id()` Returns `str` Instead of `int`:**
+  * Not every database uses integer primary keys—many apps use **UUIDs**, **emails/usernames**, **MongoDB ObjectIds**, or **random tokens**, and HTTP cookies are text anyway.
+  * Anything can be converted to `str`, whereas a UUID cannot become an `int`. Flask-Login standardizes on `str` everywhere, which is why `load_user(id)` receives `"1"` and converts it back with `int(id)`.
+
+---
+
+### 17. End-to-End Authentication Flow & Database Lookup Mechanics
+
+* **Reference:** `app/routes.py`, `app/models.py`, `app/forms.py`
+* **The Golden Rule:** Web servers have **total amnesia between requests**. Once Flask sends an HTML page back, local variables (`user`, `current_user`) are wiped from server RAM—every click is a fresh request.
+
+#### A. Step-by-Step Login Lifecycle
+1. **Opening `/login` (`GET /login`):**
+   * `if current_user.is_authenticated:` checks whether Flask-Login already loaded a logged-in `User` from a valid session cookie; if so, it redirects straight to `/index` so logged-in users don't see the login form again.
+   * `form.validate_on_submit()` (shorthand for `self.is_submitted() and self.validate()`) is `False` on `GET`, so Flask renders `login.html`.
+2. **Submitting Credentials (`POST /login`):**
+   * **Building vs. Running the Query:**
+     ```python
+     user = db.session.scalar(
+         sa.select(User).where(User.username == form.username.data)
+     )
+     ```
+     * `sa.select(...)` only **constructs** the SQL query (`SELECT user.id, user.username, user.email, user.password_hash FROM user WHERE user.username = ?;`).
+     * `db.session.scalar(...)` **executes** it and returns either a reference to the `User` object in memory, or `None` if no row matched.
+   * **Password Check:** Verifies `user is not None` and `user.check_password(form.password.data)` (which calls `check_password_hash(self.password_hash, password)`). On failure, flashes an error and redirects back to `/login`.
+   * **Handing Off to Flask-Login (`login_user`):**
+     * Calls `user.get_id()` (reads `user.id` from that DB row $\rightarrow$ `"1"`).
+     * Writes `{"_user_id": "1"}` into Flask's `session` dictionary and attaches a signed `Set-Cookie` header to the redirect response (`/index`).
+     * Request ends; the local `user` variable is destroyed from memory.
+3. **Every Page After Login (`GET /index`, etc.):**
+   * Browser automatically attaches `Cookie: session=...` to the request.
+   * Flask verifies the cookie's cryptographic signature with `SECRET_KEY` and extracts `"1"`.
+   * Because `"1"` is just an ID string (not the user's `username`, `email`, or `posts`), Flask-Login calls your `@login.user_loader` callback:
+     ```python
+     @login.user_loader
+     def load_user(id):
+         return db.session.get(User, int(id))
+     ```
+   * **What `load_user` does & returns:**
+     * `@login.user_loader` registers `load_user` on `LoginManager` (`login`) and returns the function unchanged.
+     * `db.session.get(User, int(id))` runs a fast, indexed primary-key lookup (`SELECT user.id, user.username, user.email, user.password_hash FROM user WHERE user.id = ?;`)—**checking SQLAlchemy's per-request in-memory identity map first** so it skips the SQL query entirely if that `User` was already loaded during the same request.
+     * Returns a `User` instance (which becomes `current_user`), or `None` if the user was deleted from the DB (Flask-Login then treats them as `AnonymousUserMixin`).
+   * Once the response is sent, `current_user` is discarded from RAM until the next click.
+
+#### B. Key Mental-Model Corrections
+* **URLs vs. Files:** Users visit **URLs** (`/login`, `/index`), and Flask routes them to the matching Python functions in `routes.py` (which are linked together at the bottom of `app/__init__.py`).
+* **The DB is NOT told you logged in:** Once `routes.py` finds the `User` row and checks the password, the database's job during login is finished. `login_user(user)` writes **zero** rows to the database—it only sets the signed cookie.
+* **Flask (not the browser) verifies the cookie:** The browser merely **stores and sends** the cookie. The Flask server is the bouncer that checks the `SECRET_KEY` signature and loads `current_user`.
+
+---
+
+### 18. Cookies, `SECRET_KEY`, & Stateless Client-Side Sessions
+
+* **Reference:** `config.py` (`SECRET_KEY`), Flask `session`, `login_user(..., remember=...)`
+
+#### A. Physical Mechanics & HTTP Handshake
+* **What a Cookie Physically Is:** A tiny line of plain text (`name=value`) stored by the browser in RAM or a local browser profile database on disk.
+* **Header Handshake:**
+  1. Login response sends: `Set-Cookie: session=eyJfdXNlcl9pZCI6IjEifQ...; HttpOnly; Path=/`
+  2. Every later browser request automatically includes: `Cookie: session=eyJfdXNlcl9pZCI6IjEifQ...`
+* **Security & Scope Flags:**
+  * **`HttpOnly`:** Blocks JavaScript (`document.cookie`) from reading the cookie, protecting against session theft via XSS attacks.
+  * **`Path=/`:** Tells the browser to attach this cookie to every URL on the site (`/index`, `/login`, `/profile`), not just `/login`.
+  * **Live Inspection:** Browser DevTools (`F12`) $\rightarrow$ **Network** tab (view `Set-Cookie` in `/login` Response Headers and `Cookie` in `/index` Request Headers) or **Application $\rightarrow$ Cookies**.
+
+#### B. Client-Side Sessions, `SECRET_KEY`, & Scaling to 1M Users
+* **Flask Stores ZERO Session Cookies:** Even with 1 million logged-in users, Flask stores **0** sessions in RAM or the DB. Each user's browser stores its own wristband (cookie).
+* **`SECRET_KEY` Never Leaves the Server:** `SECRET_KEY` (`config.py`) is the **ink stamp** kept strictly on the server; the cookie is the **stamped wristband** given to the browser. If the browser ever had `SECRET_KEY`, users could forge `"_user_id": "2"`.
+* **Signed $\neq$ Encrypted:** Flask session cookies are **tamper-proof**, not hidden. Anyone can base64-decode a Flask cookie and read `{"_user_id": "1"}`, they just cannot **modify** it without invalidating the signature. Never put passwords or secrets inside `session`.
+
+#### C. Why Flask Repeats `load_user(id)` Per Request Instead of Saving `current_user` Once
+* **Why not save `current_user` in server RAM?**
+  1. 1M users would consume gigabytes of RAM (and the server doesn't know when a user closes their tab).
+  2. Production servers run multiple worker processes/machines that don't share RAM.
+  3. SQLAlchemy model instances are tied to a single request's DB session and go stale if account data (or ban status) changes.
+* **Why not store all of `current_user` in the cookie?**
+  * Cookies have a ~4 KB limit, get uploaded on every static asset request, go stale on profile/role updates, and are user-readable.
+* **The Sweet Spot:** Store only `"1"` in the signed cookie, then execute a sub-millisecond indexed `PRIMARY KEY` lookup (`db.session.get`) per request.
+
+#### D. Cookie Lifetimes & Non-Login Uses
+* **Lifetimes:**
+  * **`session` (`remember=False`):** No expiration date; deleted when the browser fully closes (unless browser "Continue where you left off" restores session cookies).
+  * **`remember_token` (`remember=True`):** A second signed cookie saved to disk with an expiration **365 days** in the future (default), keeping you logged in across restarts.
+  * **`logout_user()`:** Sends expired/empty `Set-Cookie` headers instructing the browser to delete both cookies immediately.
+* **Why Websites Use Cookies Even Without Logins:**
+  1. **Preferences (Functional):** Dark mode, language, remembering you dismissed a banner.
+  2. **Guest / Essential Mechanics:** Shopping carts—and **Flask's `flash()` messages** (`flash('Invalid username or password')` stores the error in the `session` cookie so it survives the redirect back to `/login`).
+  3. **Analytics:** Anonymous visitor IDs for page-view counts and A/B tests.
+  4. **Ad Tracking (Marketing / Third-Party):** Cross-site tracking IDs embedded by ad networks (the main reason GDPR "Accept / Reject Cookies" banners exist).
