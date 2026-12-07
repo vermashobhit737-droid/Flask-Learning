@@ -1,5 +1,3 @@
-from flask import Flask
-
 from app import app
 import sqlalchemy.orm as so
 import sqlalchemy as sa

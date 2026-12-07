@@ -23,6 +23,8 @@ A living compendium of engineering concepts, framework internals, hidden mechani
 16. [`UserMixin`, `db.Model`, & Flask-Login's User Interface](#16-usermixin-dbmodel--flask-logins-user-interface)
 17. [End-to-End Authentication Flow & Database Lookup Mechanics](#17-end-to-end-authentication-flow--database-lookup-mechanics)
 18. [Cookies, `SECRET_KEY`, & Stateless Client-Side Sessions](#18-cookies-secret_key--stateless-client-side-sessions)
+19. [Protected Routes (`@login_required`), `next` Redirects & Open-Redirect Security](#19-protected-routes-login_required-next-redirects--open-redirect-security)
+20. [User Registration, WTForms Custom Validators (`validate_<field>`) & Logout](#20-user-registration-wtforms-custom-validators-validate_field--logout)
 
 ---
 
@@ -423,3 +425,65 @@ author: so.Mapped[User] = so.relationship(back_populates='posts')
   2. **Guest / Essential Mechanics:** Shopping carts—and **Flask's `flash()` messages** (`flash('Invalid username or password')` stores the error in the `session` cookie so it survives the redirect back to `/login`).
   3. **Analytics:** Anonymous visitor IDs for page-view counts and A/B tests.
   4. **Ad Tracking (Marketing / Third-Party):** Cross-site tracking IDs embedded by ad networks (the main reason GDPR "Accept / Reject Cookies" banners exist).
+
+---
+
+### 19. Protected Routes (`@login_required`), `next` Redirects & Open-Redirect Security
+
+* **Reference:** `app/__init__.py`, `app/routes.py`, `app/templates/base.html`, `app/templates/index.html`
+
+#### A. Enforcing Login with `@login_required` & `login_view`
+* **`login.login_view = 'login'` (`app/__init__.py`):** Tells `LoginManager` which endpoint name (`'login'`, matching `url_for('login')`) handles sign-ins so Flask-Login knows where to redirect unauthenticated visitors.
+* **Decorator Ordering Matters (`app/routes.py`):**
+  ```python
+  @app.route('/index')
+  @login_required
+  def index():
+  ```
+  `@app.route(...)` must stay **above** `@login_required` so Flask registers the protected wrapper rather than the raw function.
+* **Automatic `?next=` Query Parameter:** When an unauthenticated user hits `/index`, `@login_required` blocks `index()` and redirects to `/login?next=%2Findex`, preserving the destination they originally tried to visit.
+
+#### B. Safe Post-Login Redirects (`request.args` & `urlsplit`)
+```python
+next_page = request.args.get('next')
+if not next_page or urlsplit(next_page).netloc != '':
+    next_page = url_for('index')
+return redirect(next_page)
+```
+* **Three Cases Handled:**
+  1. **No `next` argument:** `next_page` is `None` $\rightarrow$ defaults to `url_for('index')`.
+  2. **Relative path (e.g., `/index`):** `urlsplit(next_page).netloc` is `''` (no domain) $\rightarrow$ safely redirects to `next_page`.
+  3. **Full external URL (e.g., `https://evil.com/...`):** `urlsplit(next_page).netloc` is non-empty (`!= ''`) $\rightarrow$ rejected and replaced with `url_for('index')`.
+* **Why Check `netloc == ''` (Open-Redirect Protection):** Without this check, an attacker could send a victim a legitimate link like `https://yoursite.com/login?next=https://fake-phishing-site.com`—after signing in, your own app would redirect the user straight to the attacker's domain.
+
+#### C. Auth-Aware Templates (`current_user` in Jinja)
+* **No Manual User Passing Needed:** Flask-Login automatically injects `current_user` into every Jinja template context, so `index.html` renders `{{ current_user.username }}` directly without `routes.py` passing a `user` dict.
+* **Dynamic Navigation (`base.html`):** Uses `{% if current_user.is_anonymous %}` and `{{ url_for(...) }}` to swap the **Login** link for **Logout** once authenticated.
+
+---
+
+### 20. User Registration, WTForms Custom Validators (`validate_<field>`) & Logout
+
+* **Reference:** `app/forms.py` (`RegistrationForm`), `app/routes.py` (`/register`, `/logout`), `app/templates/register.html`
+
+#### A. Stock & Custom WTForms Validators (`RegistrationForm`)
+* **Stock Validators:**
+  * `Email()`: Verifies the input matches standard email address structure.
+  * `EqualTo('password')`: On `password2`, ensures the repeated password matches the `password` field verbatim.
+* **WTForms `validate_<field_name>` Convention:**
+  ```python
+  def validate_username(self, username):
+      user = db.session.scalar(sa.select(User).where(User.username == username.data))
+      if user is not None:
+          raise ValidationError('Please use a different username.')
+  ```
+  * Any method named `validate_<field_name>` is **automatically discovered and run by WTForms** during `form.validate_on_submit()` alongside stock validators.
+  * Raising `ValidationError(...)` fails validation cleanly and appends the message to `form.<field>.errors` for the template to display.
+* **`db.session.scalar()` vs. `db.session.scalars()`:** Because `username` and `email` have `unique=True`, a query can match at most **one** row. `db.session.scalar(...)` returns that single `User` object (or `None`) directly instead of a multi-row `ScalarResult` stream.
+
+#### B. Registration & Logout Flow (`app/routes.py`)
+* **Registration (`GET`/`POST /register`):**
+  1. Redirects already-logged-in users (`current_user.is_authenticated`) back to `index`.
+  2. Instantiates `User(username=..., email=...)`, hashes the password via `user.set_password(form.password.data)` (never storing raw passwords), stages with `db.session.add(user)`, and persists with `db.session.commit()`.
+  3. Flashes a confirmation message and redirects to `login`.
+* **Logout (`/logout`):** Calls `logout_user()` (instructing the browser to clear `session` and `remember_token` cookies) and redirects to `index` (which, when protected by `@login_required`, bounces straight to `/login`).

@@ -46,6 +46,8 @@ class User(UserMixin, db.Model): #User(username,email,password hash)
         self.password_hash = generate_password_hash(password)
 
     def check_password(self,password):
+        if not self.password_hash:
+            return False
         return check_password_hash(self.password_hash,password)
     
     def __repr__(self): #controls how an object is represented as text when printed or inspected in the console.
