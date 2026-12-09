@@ -25,6 +25,11 @@ A living compendium of engineering concepts, framework internals, hidden mechani
 18. [Cookies, `SECRET_KEY`, & Stateless Client-Side Sessions](#18-cookies-secret_key--stateless-client-side-sessions)
 19. [Protected Routes (`@login_required`), `next` Redirects & Open-Redirect Security](#19-protected-routes-login_required-next-redirects--open-redirect-security)
 20. [User Registration, WTForms Custom Validators (`validate_<field>`) & Logout](#20-user-registration-wtforms-custom-validators-validate_field--logout)
+21. [Dynamic URL Routes (`/user/<username>`), `url_for()` Args & `db.first_or_404()`](#21-dynamic-url-routes-userusername-url_for-args--dbfirst_or_404)
+22. [Gravatar Avatars, MD5 Digests & Bytes vs. Strings (`hashlib.md5`)](#22-gravatar-avatars-md5-digests--bytes-vs-strings-hashlibmd5)
+23. [Jinja2 Partials (`_post.html`), `include` Scope & Profile Ownership Checks](#23-jinja2-partials-_posthtml-include-scope--profile-ownership-checks)
+24. [Request Hooks (`@app.before_request`), Dirty Tracking & SQLite Batch Migrations](#24-request-hooks-appbefore_request-dirty-tracking--sqlite-batch-migrations)
+25. [Profile Editing (`TextAreaField`, `Length`), Validation Preservation & PRG Pattern](#25-profile-editing-textareafield-length-validation-preservation--prg-pattern)
 
 ---
 
@@ -487,3 +492,119 @@ return redirect(next_page)
   2. Instantiates `User(username=..., email=...)`, hashes the password via `user.set_password(form.password.data)` (never storing raw passwords), stages with `db.session.add(user)`, and persists with `db.session.commit()`.
   3. Flashes a confirmation message and redirects to `login`.
 * **Logout (`/logout`):** Calls `logout_user()` (instructing the browser to clear `session` and `remember_token` cookies) and redirects to `index` (which, when protected by `@login_required`, bounces straight to `/login`).
+
+---
+
+### 21. Dynamic URL Routes (`/user/<username>`), `url_for()` Args & `db.first_or_404()`
+
+* **Reference:** `app/routes.py`, `app/templates/base.html`
+
+#### A. Dynamic URL Segments & Werkzeug Converters
+```python
+@app.route('/user/<username>')
+@login_required
+def user(username):
+```
+* **How `<username>` Works:** Angle brackets define a **dynamic URL variable**. When a user visits `/user/alice`, Werkzeug's URL router extracts `'alice'` and passes it as `username='alice'` to `user(username)`.
+* **Default `string` Converter:** Without a type prefix, `<username>` uses Werkzeug's `string` converter, which matches any text **except slashes (`/`)**. (Use `<int:id>` for integers, or `<path:subpath>` if slashes should match.)
+* **Building Dynamic URLs (`url_for`):**
+  ```html
+  <a href="{{ url_for('user', username=current_user.username) }}">Profile</a>
+  ```
+  `url_for()` inspects the route map for `'user'`, sees the `<username>` placeholder, and injects the keyword argument (URL-encoding special characters automatically). Extra keyword args that don't match route placeholders become `?key=value` query params.
+
+#### B. Fail-Fast Lookups with `db.first_or_404()`
+```python
+user = db.first_or_404(sa.select(User).where(User.username == username))
+```
+* **Under the Hood:** Flask-SQLAlchemy runs `self.session.execute(statement).scalar()`. If `None` comes back, it immediately calls Flask/Werkzeug's `abort(404)` (raising a `NotFound` HTTPException), short-circuiting the view function and returning a `404 Not Found` response without manual `if user is None:` boilerplate.
+
+---
+
+### 22. Gravatar Avatars, MD5 Digests & Bytes vs. Strings (`hashlib.md5`)
+
+* **Reference:** `app/models.py` (`User.avatar`)
+  ```python
+  def avatar(self, size):
+      digest = md5(self.email.lower().encode('utf-8')).hexdigest()
+      return f'https://www.gravatar.com/avatar/{digest}?d=identicon&s={size}'
+  ```
+* **Why `.lower()`:** Gravatar normalizes email addresses to lowercase (and trims whitespace) before hashing, so `Alice@Example.com` and `alice@example.com` map to the same avatar.
+* **Why `.encode('utf-8')`:** Python `str` values are abstract Unicode text, while cryptographic hash functions (`hashlib.md5`) operate strictly on raw **bytes** (`b'...'`). `.encode('utf-8')` converts text into byte representation; passing a `str` directly raises `TypeError: Strings must be encoded before hashing`.
+* **`.digest()` vs. `.hexdigest()`:** `.digest()` returns raw 16-byte binary data; `.hexdigest()` formats those 16 bytes into a URL-safe **32-character lowercase hexadecimal string**.
+* **Gravatar Query Params (`d=` & `s=`):**
+  * `s={size}` (`size`): Requested square pixel dimension (e.g., `128`, `36`).
+  * `d=identicon` (`default` — **not** `id=`): Fallback generator when no Gravatar account exists for that email (`identicon` draws a deterministic geometric pattern from the hash; other options include `mp`, `retro`, `robohash`, `404`).
+* **Under the Hood (Zero Local Storage):** The Flask server stores **no** image files—the browser downloads the PNG directly from `gravatar.com` via `<img src="...">` (and caches it per URL).
+
+---
+
+### 23. Jinja2 Partials (`_post.html`), `include` Scope & Profile Ownership Checks
+
+* **Reference:** `app/templates/user.html`, `app/templates/_post.html`, `app/templates/base.html`
+
+#### A. Sub-Templates (`{% include %}`) & Naming Convention
+* **Leading Underscore (`_post.html`):** A template naming convention signaling a **partial** (a fragment meant to be embedded, not a standalone full HTML page).
+* **Shared Context:** `{% include '_post.html' %}` inside `{% for post in posts %}` shares the caller's Jinja scope, so `_post.html` directly reads `post` from the loop variable without passing arguments.
+
+#### B. Template Comments vs. HTML vs. CSS/JS Comments
+| Syntax | Language | Sent in HTML Response? | Rendered on Screen? |
+| :--- | :--- | :--- | :--- |
+| `{# ... #}` | Jinja2 | **No** (stripped server-side) | No |
+| `<!-- ... -->` | HTML | Yes (visible in View Source) | No |
+| `/* ... */` | CSS / JS | Yes | **Yes — appears as literal text inside HTML!** |
+
+* **Rule of Thumb:** Always use `{# ... #}` for study notes inside `.html` Jinja templates so notes aren't leaked to users or shown in the UI.
+
+#### C. Ownership Checks (`{% if user == current_user %}`)
+* **Under the Hood:** `current_user` is a Werkzeug `LocalProxy` wrapping the logged-in `User`. Evaluating `user == current_user` forwards `==` through `LocalProxy` to `UserMixin.__eq__`, which compares `self.get_id() == other.get_id()`. Because both instances come from the same request's SQLAlchemy **Identity Map**, `user` and `current_user._get_current_object()` are also the exact same Python object in RAM when viewing your own profile.
+
+---
+
+### 24. Request Hooks (`@app.before_request`), Dirty Tracking & SQLite Batch Migrations
+
+* **Reference:** `app/routes.py`, `app/models.py`, `migrations/versions/`
+
+#### A. `@app.before_request` Execution Mechanics
+```python
+@app.before_request
+def before_request():
+    if current_user.is_authenticated:
+        current_user.last_seen = datetime.now(timezone.utc)
+        db.session.commit()
+```
+* **Lifecycle Hook:** Flask executes every registered `@app.before_request` function **right before** routing to the matched view function (inside the active app and request context, after Flask-Login has access to cookies).
+* **No `db.session.add()` Needed:** Evaluating `current_user.is_authenticated` invokes `load_user(id)`, which runs `db.session.get(User, int(id))`. That places the `User` row into the current request's `db.session` **Identity Map** (`persistent` state). Mutating `current_user.last_seen` moves it into `db.session.dirty`, so `db.session.commit()` emits an `UPDATE` automatically.
+* **Caveat:** `@app.before_request` runs on **every** request handled by Flask (including static files like `/static/main.css` if Flask serves them), triggering a DB `UPDATE` + `COMMIT` each time.
+
+#### B. Column Type Accuracy & SQLite `batch_alter_table`
+* **Type Annotation Controls DDL:** In SQLAlchemy 2.0, `so.Mapped[Optional[datetime]]` maps to `sa.DateTime()`, whereas `so.Mapped[Optional[str]]` maps to `sa.String()` (`VARCHAR`). Even though SQLite accepts an ISO string from `datetime.now(...)` via dynamic typing, querying a `String` column returns a `str` instead of a Python `datetime` object (breaking `.strftime()` and datetime formatting libraries).
+* **Why Alembic Uses `op.batch_alter_table('user')`:** SQLite's `ALTER TABLE` has limited column-alteration/drop support across versions. Alembic's batch mode abstracts schema changes (creating a shadow table, copying rows, and swapping when needed—especially during `downgrade()` `drop_column`).
+
+---
+
+### 25. Profile Editing (`TextAreaField`, `Length`), Validation Preservation & PRG Pattern
+
+* **Reference:** `app/forms.py` (`EditProfileForm`), `app/routes.py` (`/edit_profile`), `app/templates/edit_profile.html`
+
+#### A. Form Widgets & DB-Aligned Constraints
+* **`TextAreaField`:** Renders a multi-line HTML `<textarea>` (sized via `cols=` / `rows=` in the template: `{{ form.about_me(cols=50, rows=4) }}`).
+* **`Length(min=0, max=140)`:** Mirrors the DB column constraint `sa.String(140)` at the form validation layer so oversized bios fail cleanly with a user-facing error instead of truncating or throwing a DB error.
+
+#### B. The Three-Way Branch in `/edit_profile` (`GET` vs. Valid `POST` vs. Invalid `POST`)
+```python
+if form.validate_on_submit():
+    current_user.username = form.username.data
+    current_user.about_me = form.about_me.data
+    db.session.commit()
+    flash('Your changes have been saved.')
+    return redirect(url_for('edit_profile'))
+elif request.method == 'GET':
+    form.username.data = current_user.username
+    form.about_me.data = current_user.about_me
+return render_template('edit_profile.html', title='Edit Profile', form=form)
+```
+1. **Valid `POST` (`validate_on_submit()` is `True`):** Writes form values to `current_user`, commits, flashes confirmation, and redirects (**Post/Redirect/Get (PRG)** pattern—prevents browsers from showing *"Confirm Form Resubmission"* or re-submitting `POST` on page refresh).
+2. **Initial `GET` (`elif request.method == 'GET'`):** Copies current DB values into `form.*.data` so the inputs start pre-populated.
+3. **Invalid `POST` (falls through):** `validate_on_submit()` is `False` *and* `request.method` is `'POST'`. Skipping the `elif` keeps the user's just-submitted values and `form.<field>.errors` intact so they can fix typos without losing what they typed.
+* **Uniqueness Caveat (`IntegrityError`):** Because `User.username` has `unique=True`, an edit form without a custom `validate_username` check (allowing the user's *own* current username while rejecting other users' names) will raise `sqlalchemy.exc.IntegrityError` if someone picks an already-taken username.

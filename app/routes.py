@@ -1,11 +1,12 @@
 from flask import render_template, flash, redirect, url_for, request
 from app import app
-from app.forms import LoginForm, RegistrationForm
+from app.forms import LoginForm, RegistrationForm, EditProfileForm
 from flask_login import current_user, login_user, logout_user, login_required
 import sqlalchemy as sa
 from app import db
 from app.models import User
 from urllib.parse import urlsplit
+from datetime import datetime, timezone
 
 @app.route('/')
 @app.route('/index')
@@ -104,3 +105,66 @@ def register():
         flash('Congrats, you are registered to this shitty website')
         return redirect(url_for('login'))
     return render_template('register.html',title='Register',form=form)
+
+@app.route('/user/<username>')
+#                 ^Flask will accept any text in that portion of the URL, and will invoke the view function with the actual text as an argument
+@login_required
+def user(username):
+    # load the user from the database
+    user = db.first_or_404(sa.select(User).where(User.username == username))
+    # "db.first_or_404()", which works like scalar() when there are results, 
+    # but in the case that there are no results it automatically sends a 404 error back to the client.
+    # By executing the query in this way we save ourself from checking if the query returned a user,
+    # because when the username does not exist in the database the function will not return and instead a 404 exception will be raised.
+
+    # a fake list of posts for this user
+    posts = [
+        {'author' : user, 'body' : 'Test post #1'},
+        {'author' : user, 'body' : 'Test pos #2'}
+    ]
+
+    return render_template('user.html', user=user, posts=posts)
+
+
+# for the last_seen field
+# write the current time on this field for a given user 
+# whenever that user sends a request to the server.
+# Adding the login to set this field on every possible view function that can be requested from the browser is obviously impractical
+# But executing a bit of generic logic ahead of a request being dispatched to a view function is such a common task in web applications that Flask offers it as a native feature
+
+@app.before_request
+def before_request():
+    if current_user.is_authenticated:
+        current_user.last_seen = datetime.now(timezone.utc)
+        db.session.commit()
+
+# why there is no "db.session.add()" before the commit?, when we reference current_user, Flask-Login will invoke the user loader callback function,
+# which will run a database query that will put the target user in the database session. 
+# So you can add the user again in this function, but it is not necessary because it is already there.
+
+@app.route('/edit_profile',methods=['GET','POST'])
+@login_required
+def edit_profile():
+    form = EditProfileForm()
+    if form.validate_on_submit():
+        # We copy the data from the form into the user object and then write the object to the database
+        current_user.username = form.username.data
+        current_user.about_me = form.about_me.data
+        db.session.commit()
+        flash('Your changes have been saved.')
+        return redirect(url_for('edit_profile'))
+    # form.validate_on_submit --> false; 
+    # either 1) the browser just sent a GET request
+    # or 2) browser sends a POST request with form data, but something in that data is invalid
+    elif request.method == 'GET':
+        # We want to pre-populate the fields with the data that is stored in the database, 
+        # so we need to do the reverse of what we did on the submission case and move the data stored in the user fields to the form, 
+        # as this will ensure that those form fields have the current data stored for the user
+
+        form.username.data = current_user.username
+        form.about_me.data = current_user.about_me
+
+        # in the case of a validation error we do not want to write anything to the form fields,
+        # because those were already populated by WTForms
+        
+    return render_template('edit_profile.html', title='Edit Profile', form=form)

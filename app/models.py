@@ -6,6 +6,7 @@ from app import db
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_login import UserMixin
 from app import login
+from hashlib import md5
 
 ##Inheriting from UserMixin provides default implementations for all the 4 things automatically
 # is_authenticated :- whether the user is already logged in or not
@@ -42,6 +43,12 @@ class User(UserMixin, db.Model): #User(username,email,password hash)
         back_populates='author'
     )
 
+    about_me : so.Mapped[Optional[str]] = so.mapped_column(sa.String(140))
+
+    last_seen : so.Mapped[Optional[datetime]] = so.mapped_column(
+        default=lambda: datetime.now(timezone.utc)
+    )
+
     def set_password(self,password):
         self.password_hash = generate_password_hash(password)
 
@@ -49,6 +56,19 @@ class User(UserMixin, db.Model): #User(username,email,password hash)
         if not self.password_hash:
             return False
         return check_password_hash(self.password_hash,password)
+
+    # The new "avatar()" method of the User class returns the URL of the user's avatar image,
+    # scaled to the requested size in pixels. For users that don't have an avatar registered,
+    # an "identicon" image will be generated.
+
+    def avatar(self,size):
+        digest = md5(self.email.lower().encode('utf-8')).hexdigest()
+        return f'https://www.gravatar.com/avatar/{digest}?id=identicon&s={size}'
+    
+    # To generate the MD5 hash, We first convert the email to lower case, as this is required 
+    # by the Gravatar service. Then, because the MD5 support in Python 
+    # works on bytes and not on strings, We encode the string as bytes before passing it on 
+    # to the hash function.
     
     def __repr__(self): #controls how an object is represented as text when printed or inspected in the console.
         return f'<User {self.username} ({self.email})>'
